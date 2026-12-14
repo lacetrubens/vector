@@ -1,0 +1,428 @@
+#!/bin/sh
+# Cliente de logs universal (Vector) - envia os logs deste servidor ao Vector principal.
+#
+# Instalar (interativo ou com variaveis):
+#   curl -fsSL https://raw.githubusercontent.com/lacetrubens/vector/refs/heads/main/vector_install | sh
+#   curl -fsSL <url> | NOC_PROJECT=gps NOC_ENV=prod NOC_PROFILES=traccar,nginx sh
+#
+# Depois de instalado, as fontes de log sao um arquivo editavel e o comando "noc-vector":
+#   noc-vector sources        mostra /etc/vector/noc-sources.conf
+#   noc-vector add <linha>    acrescenta uma fonte (formato abaixo) e aplica
+#   noc-vector edit           abre o arquivo no editor e aplica
+#   noc-vector apply          regera o vector.yaml, valida e reinicia
+#   noc-vector status         servico, DNS, porta e erros recentes
+#
+# Formato de cada fonte (uma por linha):   tipo|nome|alvo|opcoes
+#   tipo    file | docker | journal
+#   nome    rotulo da aplicacao nos logs (campo appname)
+#   alvo    file: caminho/glob absoluto | docker: nome do conteiner (* = todos) | journal: unidade (vazio = todas)
+#   opcoes  chave=valor separadas por ";"  (todas opcionais)
+#             formato=iso|nginx|none     como extrair data e nivel (padrao none)
+#             tz=+0000                   fuso das datas do formato iso (padrao +0000 = UTC)
+#             multiline=iso|REGEX        linhas que iniciam um evento (stack traces)
+#             exclude=a,b                file: globs a ignorar | docker: conteineres a ignorar
+#             inicio=fim|comeco          file: ler so o novo (padrao) ou o arquivo inteiro
+# Exemplos:
+#   file|traccar|/opt/traccar/logs/tracker-server.log|formato=iso;tz=+0000;multiline=iso
+#   docker|nginx|nginx|formato=nginx
+#   docker|conteineres|*|exclude=portainer
+#   journal|sistema||
+#
+# Variaveis da instalacao (todas opcionais):
+#   NOC_PROJECT, NOC_ENV(prod), NOC_HOSTNAME, NOC_GW(vector.app), NOC_GW_PORT(514), VECTOR_VERSION
+#   NOC_PROFILES   perfis prontos: traccar, nginx, docker, journal  (separados por virgula)
+#   NOC_SOURCES    fontes extras, uma por ";;"   (ex.: "file|app|/var/log/app/*.log|multiline=iso;;journal|sys||")
+#   NOC_LOG_PATHS  atalho antigo: arquivos separados por virgula
+#   NOC_DOCKER=auto|yes|no  NOC_JOURNAL=yes|no  NOC_MULTILINE=regex   (atalhos antigos)
+#   NOC_DRY_RUN=1  gera /tmp/vector.yaml.dryrun e /tmp/noc-sources.conf.dryrun, sem instalar nada
+#
+# "vector.app" deve existir no DNS interno. O script nao contem IPs, nomes de servidores nem credenciais.
+
+set -eu
+
+CONF_DIR="${NOC_CONF_DIR:-/etc/vector}"
+SRC_FILE="$CONF_DIR/noc-sources.conf"
+ENV_FILE="$CONF_DIR/noc.env"
+HELPER="/usr/local/bin/noc-vector"
+DRY="${NOC_DRY_RUN:-0}"
+ISO_RE='^\d{4}-\d{2}-\d{2}'
+
+say()  { printf '%s\n' "$*"; }
+step() { printf '\n==> %s\n' "$*"; }
+die()  { printf 'ERRO: %s\n' "$*" >&2; exit 1; }
+
+SUDO=""
+if [ "$DRY" != "1" ] && [ "$(id -u)" -ne 0 ]; then
+  command -v sudo >/dev/null 2>&1 || die "execute como root ou instale o sudo"
+  SUDO="sudo"
+fi
+
+# ============================================================================
+# Geracao da configuracao (usada pela instalacao e pelo "noc-vector apply")
+# ============================================================================
+SAFE_RE='^[A-Za-z0-9_.-]+$'
+PATH_RE='^/[A-Za-z0-9_./*?-]+$'
+REGEX_RE='^[]A-Za-z0-9^$\\.+*?(){}:_/ [-]+$'
+
+opt() { # opt "<opcoes>" chave padrao
+  _o="$(printf '%s' "$1" | tr ';' '\n' | sed -n "s/^[[:space:]]*$2=//p" | head -n1)"
+  printf '%s' "${_o:-$3}"
+}
+
+gen_config() { # gen_config <sources-file> <env-file>
+  _src="$1"; _env="$2"
+  # shellcheck disable=SC1090
+  . "$_env"
+  _inputs=""; _n=0
+  echo "data_dir: /var/lib/vector"
+  echo "sources:"
+  _tmp_t="$(mktemp)"
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in ''|\#*) continue ;; esac
+    _n=$((_n+1))
+    tipo="$(printf '%s' "$line" | cut -d'|' -f1 | tr -d ' ')"
+    nome="$(printf '%s' "$line" | cut -d'|' -f2 | tr -d ' ')"
+    alvo="$(printf '%s' "$line" | cut -d'|' -f3 | tr -d ' ')"
+    opcs="$(printf '%s' "$line" | cut -d'|' -f4-)"
+    printf '%s' "$nome" | grep -Eq "$SAFE_RE" || die "linha $_n: nome invalido '$nome'"
+    fmt="$(opt "$opcs" formato none)"
+    case "$fmt" in iso|nginx|none) ;; *) die "linha $_n: formato deve ser iso, nginx ou none" ;; esac
+    tz="$(opt "$opcs" tz +0000)"
+    printf '%s' "$tz" | grep -Eq '^[+-][0-9]{4}$' || die "linha $_n: tz deve ser como +0000 ou -0300"
+    ml="$(opt "$opcs" multiline '')"
+    [ "$ml" = iso ] && ml="$ISO_RE"
+    [ -z "$ml" ] || printf '%s' "$ml" | grep -Eq "$REGEX_RE" || die "linha $_n: multiline com caracteres nao permitidos"
+    exc="$(opt "$opcs" exclude '')"
+    id="s${_n}_$(printf '%s' "$nome" | tr '.-' '__')"
+    echo "  $id:"
+    case "$tipo" in
+      file)
+        printf '%s' "$alvo" | grep -Eq "$PATH_RE" || die "linha $_n: caminho invalido '$alvo'"
+        echo "    type: file"
+        echo "    include:"
+        echo "      - $alvo"
+        if [ -n "$exc" ]; then
+          echo "    exclude:"
+          printf '%s' "$exc" | tr ',' '\n' | while read -r e; do
+            printf '%s' "$e" | grep -Eq '^[A-Za-z0-9_./*?-]+$' || die "linha $_n: exclude invalido '$e'"
+            echo "      - \"$e\""
+          done
+        fi
+        if [ "$(opt "$opcs" inicio fim)" = comeco ]; then echo "    read_from: beginning"; else echo "    read_from: end"; fi
+        echo "    ignore_older_secs: 604800"
+        if [ -n "$ml" ]; then
+          printf "    multiline:\n      start_pattern: '%s'\n      mode: halt_before\n      condition_pattern: '%s'\n      timeout_ms: 1000\n" "$ml" "$ml"
+        fi
+        ;;
+      docker)
+        echo "    type: docker_logs"
+        if [ "$alvo" != "*" ]; then
+          printf '%s' "$alvo" | grep -Eq "$SAFE_RE" || die "linha $_n: conteiner invalido '$alvo'"
+          echo "    include_containers: [\"$alvo\"]"
+        elif [ -n "$exc" ]; then
+          echo "    exclude_containers:"
+          printf '%s' "$exc" | tr ',' '\n' | while read -r e; do
+            printf '%s' "$e" | grep -Eq "$SAFE_RE" || die "linha $_n: exclude invalido '$e'"
+            echo "      - \"$e\""
+          done
+        fi
+        ;;
+      journal)
+        echo "    type: journald"
+        echo "    current_boot_only: true"
+        if [ -n "$alvo" ]; then
+          printf '%s' "$alvo" | grep -Eq '^[A-Za-z0-9_.@:-]+$' || die "linha $_n: unidade invalida '$alvo'"
+          echo "    include_units: [\"$alvo\"]"
+        fi
+        ;;
+      *) die "linha $_n: tipo deve ser file, docker ou journal" ;;
+    esac
+    # transform por fonte: marca o app e extrai data/nivel conforme o formato
+    {
+      echo "  t_$id:"
+      echo "    type: remap"
+      echo "    inputs: [$id]"
+      echo "    source: |"
+      echo "      .noc_app = \"$nome\""
+      echo "      .noc_ts = now()"
+      echo "      .noc_level = \"info\""
+      case "$fmt" in
+        iso) cat <<VRL
+      msg = string!(.message)
+      m, err = parse_regex(msg, r'^(?P<d>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})[,.0-9]*\s+(?P<l>[A-Za-z]+)')
+      if err == null {
+        t, e2 = parse_timestamp(string!(m.d) + " $tz", "%Y-%m-%d %H:%M:%S %z")
+        if e2 == null { .noc_ts = t }
+        .noc_level = downcase(string!(m.l))
+      }
+VRL
+        ;;
+        nginx) cat <<'VRL'
+      msg = string!(.message)
+      p, err = parse_nginx_log(msg, "combined")
+      if err == null {
+        t = p.timestamp
+        if is_timestamp(t) { .noc_ts = t }
+        st = to_int(p.status)
+        if st >= 500 { .noc_level = "error" } else if st >= 400 { .noc_level = "warn" }
+      } else if contains(msg, "[error]") || contains(msg, "[crit]") {
+        .noc_level = "error"
+      } else if contains(msg, "[warn]") {
+        .noc_level = "warn"
+      }
+VRL
+        ;;
+      esac
+    } >> "$_tmp_t"
+    _inputs="${_inputs:+$_inputs, }t_$id"
+  done < "$_src"
+  [ "$_n" -gt 0 ] || die "nenhuma fonte em $_src"
+  echo "transforms:"
+  cat "$_tmp_t"; rm -f "$_tmp_t"
+  echo "  filtro:"
+  echo "    type: filter"
+  echo "    inputs: [$_inputs]"
+  echo "    condition: '!(.label.\"noc.logs\" == \"false\")'"
+  cat <<VRL_EOF
+  syslog_line:
+    type: remap
+    inputs: [filtro]
+    source: |
+      msg = replace(string!(.message), "\\n", " | ")
+      app = string(.label."noc.app") ?? string!(.noc_app)
+      origem = string(.container_name) ?? string(.file) ?? string(._SYSTEMD_UNIT) ?? "-"
+      origem = replace(origem, "\\"", "")
+      lvl = string!(.noc_level)
+      sev = 6
+      if lvl == "error" || lvl == "err" || lvl == "fatal" || lvl == "critical" || lvl == "severe" { sev = 3 }
+      else if lvl == "warn" || lvl == "warning" { sev = 4 }
+      else if lvl == "debug" || lvl == "trace" { sev = 7 }
+      pri = 128 + sev
+      ts = format_timestamp!(.noc_ts, "%Y-%m-%dT%H:%M:%S%.3fZ")
+      .message = "<" + to_string(pri) + ">1 " + ts + " $NOC_HOSTNAME " + app + " - - [noc@0 project=\\"$NOC_PROJECT\\" env=\\"$NOC_ENV\\" source=\\"" + origem + "\\" level=\\"" + lvl + "\\"] " + msg
+sinks:
+  gw:
+    type: socket
+    mode: tcp
+    inputs: [syslog_line]
+    address: $NOC_GW:$NOC_GW_PORT
+    encoding:
+      codec: text
+    buffer:
+      type: disk
+      max_size: 268435488
+      when_full: block
+VRL_EOF
+}
+
+# ============================================================================
+# Modo "noc-vector <comando>" (a mesma copia do script instalada em /usr/local/bin)
+# ============================================================================
+cmd_apply() {
+  [ -f "$SRC_FILE" ] && [ -f "$ENV_FILE" ] || die "instalacao nao encontrada em $CONF_DIR"
+  _t="$(mktemp)"
+  gen_config "$SRC_FILE" "$ENV_FILE" > "$_t"
+  vector validate --no-environment "$_t" >/dev/null 2>&1 || { vector validate --no-environment "$_t" || true; rm -f "$_t"; die "configuracao invalida; nada foi alterado"; }
+  $SUDO cp "$CONF_DIR/vector.yaml" "$CONF_DIR/vector.yaml.bak" 2>/dev/null || true
+  $SUDO install -m 0644 "$_t" "$CONF_DIR/vector.yaml"; rm -f "$_t"
+  $SUDO systemctl restart vector
+  say "Configuracao aplicada e servico reiniciado."
+}
+
+cmd_status() {
+  # shellcheck disable=SC1090
+  . "$ENV_FILE"
+  $SUDO systemctl is-active --quiet vector && say "OK     servico vector ativo" || say "FALHA  servico vector inativo (journalctl -u vector -n 50)"
+  getent hosts "$NOC_GW" >/dev/null 2>&1 && say "OK     $NOC_GW resolve para $(getent hosts "$NOC_GW" | awk '{print $1; exit}')" || say "FALHA  $NOC_GW nao resolve - cadastre no DNS interno"
+  if command -v bash >/dev/null 2>&1; then
+    timeout 4 bash -c "exec 3<>/dev/tcp/$NOC_GW/$NOC_GW_PORT" 2>/dev/null && say "OK     $NOC_GW:$NOC_GW_PORT acessivel" || say "FALHA  $NOC_GW:$NOC_GW_PORT inacessivel (firewall/rota)"
+  fi
+  _e="$($SUDO journalctl -u vector --since '-5min' --no-pager -p err 2>/dev/null | tail -n 5 || true)"
+  if [ -n "$_e" ]; then say "Erros recentes:"; say "$_e"; else say "OK     sem erros recentes"; fi
+}
+
+if [ "$(basename "$0")" = "noc-vector" ]; then
+  [ "$(id -u)" -eq 0 ] || { command -v sudo >/dev/null 2>&1 && SUDO="sudo"; }
+  case "${1:-}" in
+    sources) cat "$SRC_FILE" ;;
+    add)     shift; [ $# -gt 0 ] || die "uso: noc-vector add 'tipo|nome|alvo|opcoes'"
+             printf '%s\n' "$*" | $SUDO tee -a "$SRC_FILE" >/dev/null; cmd_apply ;;
+    edit)    ${EDITOR:-vi} "$SRC_FILE" && cmd_apply ;;
+    apply)   cmd_apply ;;
+    status)  cmd_status ;;
+    *)       say "uso: noc-vector sources | add '<fonte>' | edit | apply | status"; exit 1 ;;
+  esac
+  exit 0
+fi
+
+# ============================================================================
+# Instalacao
+# ============================================================================
+TTY=""
+if ( exec < /dev/tty ) 2>/dev/null; then TTY="/dev/tty"; fi
+ask() {
+  _var="$1"; _q="$2"; _def="$3"
+  eval "_cur=\${$_var:-}"
+  [ -z "$_cur" ] || return 0
+  if [ -n "$TTY" ]; then
+    printf '%s [%s]: ' "$_q" "$_def" > "$TTY"
+    read -r _ans < "$TTY" || _ans=""
+    [ -n "$_ans" ] || _ans="$_def"
+  else
+    _ans="$_def"
+  fi
+  eval "$_var=\$_ans"
+}
+
+step "Configuracao"
+NOC_PROJECT="${NOC_PROJECT:-}"
+if [ -z "$NOC_PROJECT" ] && [ -z "$TTY" ]; then die "defina NOC_PROJECT (sem terminal para perguntar)"; fi
+ask NOC_PROJECT "Nome do sistema/projeto" "servidor"
+ask NOC_ENV "Ambiente (prod/stage/dev)" "prod"
+ask NOC_HOSTNAME "Nome do servidor nos logs" "$(hostname 2>/dev/null || echo servidor)"
+NOC_GW="${NOC_GW:-vector.app}"; NOC_GW_PORT="${NOC_GW_PORT:-514}"
+for _v in NOC_PROJECT NOC_ENV NOC_HOSTNAME NOC_GW NOC_GW_PORT; do
+  eval "_val=\${$_v}"
+  printf '%s' "$_val" | grep -Eq "$SAFE_RE" || die "valor invalido em $_v (use letras, numeros, . _ -)"
+done
+
+# --- deteccao do ambiente ----------------------------------------------------
+HAS_DOCKER=no
+if command -v docker >/dev/null 2>&1 && [ -S /var/run/docker.sock ]; then HAS_DOCKER=yes; fi
+HAS_JOURNAL=no
+[ -d /var/log/journal ] || [ -d /run/log/journal ] && HAS_JOURNAL=yes
+
+# pasta de um volume/bind de conteiner cujo destino contem a palavra (ex.: logs) - achado, nao suposto
+docker_mount_src() { # docker_mount_src <conteiner> <destino-regex>
+  [ "$HAS_DOCKER" = yes ] || return 0
+  docker inspect "$1" --format '{{range .Mounts}}{{.Source}}|{{.Destination}}{{println}}{{end}}' 2>/dev/null \
+    | awk -F'|' -v re="$2" '$2 ~ re {print $1; exit}'
+}
+
+SRC_TMP="$(mktemp)"; trap 'rm -f "$SRC_TMP"' EXIT
+add_src() { printf '%s\n' "$1" >> "$SRC_TMP"; }
+
+profile() {
+  case "$1" in
+    traccar)
+      _d="$(docker_mount_src traccar '/logs$')"; [ -n "$_d" ] || _d="/opt/traccar/logs"
+      add_src "file|traccar|$_d/tracker-server.log|formato=iso;tz=+0000;multiline=iso"
+      ;;
+    nginx)   add_src "docker|nginx|nginx|formato=nginx" ;;
+    docker)  add_src "docker|conteineres|*|exclude=" ;;
+    journal) add_src "journal|sistema||" ;;
+    *) die "perfil desconhecido: $1 (traccar, nginx, docker, journal)" ;;
+  esac
+}
+
+for p in $(printf '%s' "${NOC_PROFILES:-}" | tr ',' ' '); do profile "$p"; done
+if [ -n "${NOC_SOURCES:-}" ]; then printf '%s\n' "$NOC_SOURCES" | sed 's/;;/\n/g' >> "$SRC_TMP"; fi
+if [ -n "${NOC_LOG_PATHS:-}" ]; then
+  set -f
+  for p in $(printf '%s' "$NOC_LOG_PATHS" | tr ',' ' '); do
+    _nm="$(basename "$(dirname "$p")")"; _nm="$(printf '%s' "$_nm" | tr -c 'A-Za-z0-9_.-' '_')"
+    _ml=""; [ -z "${NOC_MULTILINE:-}" ] || _ml=";multiline=${NOC_MULTILINE}"
+    add_src "file|${NOC_APP:-$_nm}|$p|${_ml#;}"
+  done
+  set +f
+fi
+case "${NOC_DOCKER:-}" in yes) add_src "docker|conteineres|*|exclude=" ;; esac
+case "${NOC_JOURNAL:-}" in yes) add_src "journal|sistema||" ;; esac
+
+if [ ! -s "$SRC_TMP" ]; then
+  # nada informado: usa o que foi detectado
+  [ "$HAS_DOCKER" != yes ] || [ "${NOC_DOCKER:-auto}" = no ] || add_src "docker|conteineres|*|exclude="
+  [ "$HAS_JOURNAL" != yes ] || [ "${NOC_JOURNAL:-no}" = no ] || add_src "journal|sistema||"
+fi
+[ -s "$SRC_TMP" ] || die "nenhuma fonte definida: use NOC_PROFILES, NOC_SOURCES ou NOC_LOG_PATHS (ou instale o Docker)"
+
+# sugestoes (comentadas) para o usuario habilitar depois com "noc-vector edit"
+{
+  echo "# Fontes de log deste servidor. Formato: tipo|nome|alvo|opcoes  (veja o cabecalho do vector_install)"
+  echo "# Edite e rode: noc-vector apply"
+  echo "# --- ativas ---"
+  cat "$SRC_TMP"
+  echo "# --- sugestoes detectadas (descomente para ativar) ---"
+  if [ "$HAS_DOCKER" = yes ]; then
+    docker ps --format '{{.Names}}' 2>/dev/null | while read -r c; do
+      d="$(docker_mount_src "$c" '[Ll]og')"
+      [ -z "$d" ] || echo "# file|$c|$d/*.log|exclude=*.gz;inicio=fim   # pasta de logs montada em $c"
+    done
+  fi
+  for f in /var/log/syslog /var/log/auth.log /var/log/nginx/access.log /var/log/nginx/error.log; do
+    [ ! -f "$f" ] || echo "# file|$(basename "$f" .log)|$f|"
+  done
+} > "$SRC_TMP.full"
+
+TMP_ENV="$(mktemp)"
+{ echo "NOC_PROJECT=$NOC_PROJECT"; echo "NOC_ENV=$NOC_ENV"; echo "NOC_HOSTNAME=$NOC_HOSTNAME"; echo "NOC_GW=$NOC_GW"; echo "NOC_GW_PORT=$NOC_GW_PORT"; } > "$TMP_ENV"
+
+say "projeto=$NOC_PROJECT env=$NOC_ENV servidor=$NOC_HOSTNAME destino=$NOC_GW:$NOC_GW_PORT"
+say "Fontes ativas:"; grep -v '^#' "$SRC_TMP.full" | sed 's/^/  /'
+
+if [ "$DRY" = "1" ]; then
+  gen_config "$SRC_TMP.full" "$TMP_ENV" > /tmp/vector.yaml.dryrun
+  cp "$SRC_TMP.full" /tmp/noc-sources.conf.dryrun
+  rm -f "$SRC_TMP.full" "$TMP_ENV"
+  step "Modo teste: /tmp/vector.yaml.dryrun e /tmp/noc-sources.conf.dryrun (nada foi instalado)"
+  exit 0
+fi
+
+# --- pacote ------------------------------------------------------------------
+step "Instalando o Vector"
+if command -v vector >/dev/null 2>&1; then
+  say "Vector ja instalado: $(vector --version 2>/dev/null | head -n1)"
+else
+  command -v curl >/dev/null 2>&1 || die "curl nao encontrado"
+  curl -1sLf 'https://setup.vector.dev' | $SUDO -E bash
+  if command -v apt-get >/dev/null 2>&1; then
+    $SUDO apt-get update -y >/dev/null
+    if [ -n "${VECTOR_VERSION:-}" ]; then $SUDO apt-get install -y "vector=$VECTOR_VERSION"; else $SUDO apt-get install -y vector; fi
+  elif command -v dnf >/dev/null 2>&1; then
+    if [ -n "${VECTOR_VERSION:-}" ]; then $SUDO dnf install -y "vector-$VECTOR_VERSION"; else $SUDO dnf install -y vector; fi
+  elif command -v yum >/dev/null 2>&1; then
+    if [ -n "${VECTOR_VERSION:-}" ]; then $SUDO yum install -y "vector-$VECTOR_VERSION"; else $SUDO yum install -y vector; fi
+  else
+    die "gerenciador de pacotes nao suportado (apt, dnf ou yum)"
+  fi
+fi
+command -v setfacl >/dev/null 2>&1 || { command -v apt-get >/dev/null 2>&1 && $SUDO apt-get install -y acl >/dev/null 2>&1 || true; }
+
+# --- permissoes --------------------------------------------------------------
+step "Permissoes de leitura para o usuario 'vector'"
+grep -q '^docker|' "$SRC_TMP.full" && getent group docker >/dev/null 2>&1 && { $SUDO usermod -aG docker vector; say "vector no grupo docker"; }
+grep -q '^journal|' "$SRC_TMP.full" && getent group systemd-journal >/dev/null 2>&1 && { $SUDO usermod -aG systemd-journal vector; say "vector no grupo systemd-journal"; }
+grep '^file|' "$SRC_TMP.full" | cut -d'|' -f3 | while read -r p; do
+  case "$p" in *[*?]*) d="${p%%[*?]*}"; d="${d%/*}" ;; *) d="$(dirname "$p")" ;; esac
+  [ -n "$d" ] || d=/
+  [ -d "$d" ] || { say "AVISO: pasta inexistente (ainda): $d"; continue; }
+  command -v setfacl >/dev/null 2>&1 || die "setfacl nao encontrado (instale o pacote 'acl')"
+  _x="$d"
+  while [ "$_x" != "/" ] && [ -n "$_x" ]; do $SUDO setfacl -m u:vector:--x "$_x" 2>/dev/null || true; _x="$(dirname "$_x")"; done
+  $SUDO setfacl -m u:vector:rx "$d" 2>/dev/null || true
+  $SUDO setfacl -R -m u:vector:rX "$d" 2>/dev/null || true
+  $SUDO setfacl -d -m u:vector:rX "$d" 2>/dev/null || true
+  say "ACL aplicada em $d"
+done
+
+# --- arquivos, helper e servico ---------------------------------------------
+step "Gravando configuracao em $CONF_DIR"
+$SUDO mkdir -p "$CONF_DIR"
+[ ! -f "$ENV_FILE" ] || $SUDO cp "$ENV_FILE" "$ENV_FILE.bak"
+[ ! -f "$SRC_FILE" ] || $SUDO cp "$SRC_FILE" "$SRC_FILE.bak"
+$SUDO install -m 0644 "$TMP_ENV" "$ENV_FILE"
+$SUDO install -m 0644 "$SRC_TMP.full" "$SRC_FILE"
+rm -f "$SRC_TMP.full" "$TMP_ENV"
+if [ -f "$0" ] && head -n1 "$0" | grep -q '^#!'; then
+  $SUDO install -m 0755 "$0" "$HELPER"
+else
+  # executado via 'curl | sh': baixa a mesma versao para ser o helper
+  _u="${NOC_INSTALL_URL:-https://raw.githubusercontent.com/lacetrubens/vector/refs/heads/main/vector_install}"; curl -fsSL "$_u" | $SUDO tee "$HELPER" >/dev/null && $SUDO chmod 0755 "$HELPER" || say "AVISO: helper noc-vector nao instalado (defina NOC_INSTALL_URL com a URL deste script)"
+fi
+cmd_apply
+sleep 3
+step "Verificacao"
+cmd_status
+say ""
+say "Pronto. Busque no VictoriaLogs por: project:$NOC_PROJECT"
+say "Para ajustar as fontes: noc-vector edit   (ou: noc-vector add 'file|app|/caminho/*.log|formato=iso')"

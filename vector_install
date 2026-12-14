@@ -220,7 +220,7 @@ VRL_EOF
 # ============================================================================
 cmd_apply() {
   [ -f "$SRC_FILE" ] && [ -f "$ENV_FILE" ] || die "instalacao nao encontrada em $CONF_DIR"
-  _t="$(mktemp)"
+  _t="$(mktemp -u /tmp/noc-vector.XXXXXX).yaml"
   gen_config "$SRC_FILE" "$ENV_FILE" > "$_t"
   vector validate --no-environment "$_t" >/dev/null 2>&1 || { vector validate --no-environment "$_t" || true; rm -f "$_t"; die "configuracao invalida; nada foi alterado"; }
   $SUDO cp "$CONF_DIR/vector.yaml" "$CONF_DIR/vector.yaml.bak" 2>/dev/null || true

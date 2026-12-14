@@ -374,7 +374,7 @@ if command -v vector >/dev/null 2>&1; then
   say "Vector ja instalado: $(vector --version 2>/dev/null | head -n1)"
 else
   command -v curl >/dev/null 2>&1 || die "curl nao encontrado"
-  curl -1sLf 'https://setup.vector.dev' | $SUDO -E bash
+  curl -1sLf 'https://setup.vector.dev' | { if [ -n "$SUDO" ]; then $SUDO -E bash; else bash; fi; }
   if command -v apt-get >/dev/null 2>&1; then
     $SUDO apt-get update -y >/dev/null
     if [ -n "${VECTOR_VERSION:-}" ]; then $SUDO apt-get install -y "vector=$VECTOR_VERSION"; else $SUDO apt-get install -y vector; fi

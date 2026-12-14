@@ -17,9 +17,9 @@
 #   nome    rotulo da aplicacao nos logs (campo appname)
 #   alvo    file: caminho/glob absoluto | docker: nome do conteiner (* = todos) | journal: unidade (vazio = todas)
 #   opcoes  chave=valor separadas por ";"  (todas opcionais)
-#             formato=iso|nginx|none     como extrair data e nivel (padrao none)
+#             formato=iso|nginx|python|none  como extrair data e nivel (padrao none)
 #             tz=+0000                   fuso das datas do formato iso (padrao +0000 = UTC)
-#             multiline=iso|REGEX        linhas que iniciam um evento (stack traces)
+#             multiline=iso|py|REGEX     agrupa stack traces: iso (linhas com data), py (Traceback do Python) ou regex
 #             exclude=a,b                file: globs a ignorar | docker: conteineres a ignorar
 #             inicio=fim|comeco          file: ler so o novo (padrao) ou o arquivo inteiro
 # Exemplos:
@@ -36,6 +36,7 @@
 #   NOC_DOCKER=auto|yes|no  NOC_JOURNAL=yes|no  NOC_MULTILINE=regex   (atalhos antigos)
 #   NOC_DRY_RUN=1  gera /tmp/vector.yaml.dryrun e /tmp/noc-sources.conf.dryrun, sem instalar nada
 #
+# Dados sensiveis (assinaturas X-Amz, senha, token, api key, authorization) sao mascarados antes do envio.
 # "vector.app" deve existir no DNS interno. O script nao contem IPs, nomes de servidores nem credenciais.
 
 set -eu
@@ -69,6 +70,15 @@ opt() { # opt "<opcoes>" chave padrao
   printf '%s' "${_o:-$3}"
 }
 
+emit_multiline() { # emit_multiline <iso-regex | py | vazio>
+  [ -n "$1" ] || return 0
+  if [ "$1" = py ]; then
+    printf "    multiline:\n      start_pattern: '^Traceback'\n      mode: continue_through\n      condition_pattern: '^(\\s|$|Traceback|The above exception|During handling|[A-Za-z_.]+(Error|Exception))'\n      timeout_ms: 1000\n"
+  else
+    printf "    multiline:\n      start_pattern: '%s'\n      mode: halt_before\n      condition_pattern: '%s'\n      timeout_ms: 1000\n" "$1" "$1"
+  fi
+}
+
 gen_config() { # gen_config <sources-file> <env-file>
   _src="$1"; _env="$2"
   # shellcheck disable=SC1090
@@ -86,12 +96,12 @@ gen_config() { # gen_config <sources-file> <env-file>
     opcs="$(printf '%s' "$line" | cut -d'|' -f4-)"
     printf '%s' "$nome" | grep -Eq "$SAFE_RE" || die "linha $_n: nome invalido '$nome'"
     fmt="$(opt "$opcs" formato none)"
-    case "$fmt" in iso|nginx|none) ;; *) die "linha $_n: formato deve ser iso, nginx ou none" ;; esac
+    case "$fmt" in iso|nginx|python|none) ;; *) die "linha $_n: formato deve ser iso, nginx, python ou none" ;; esac
     tz="$(opt "$opcs" tz +0000)"
     printf '%s' "$tz" | grep -Eq '^[+-][0-9]{4}$' || die "linha $_n: tz deve ser como +0000 ou -0300"
     ml="$(opt "$opcs" multiline '')"
     [ "$ml" = iso ] && ml="$ISO_RE"
-    [ -z "$ml" ] || printf '%s' "$ml" | grep -Eq "$REGEX_RE" || die "linha $_n: multiline com caracteres nao permitidos"
+    [ "$ml" = py ] || [ -z "$ml" ] || printf '%s' "$ml" | grep -Eq "$REGEX_RE" || die "linha $_n: multiline com caracteres nao permitidos"
     exc="$(opt "$opcs" exclude '')"
     id="s${_n}_$(printf '%s' "$nome" | tr '.-' '__')"
     echo "  $id:"
@@ -110,12 +120,11 @@ gen_config() { # gen_config <sources-file> <env-file>
         fi
         if [ "$(opt "$opcs" inicio fim)" = comeco ]; then echo "    read_from: beginning"; else echo "    read_from: end"; fi
         echo "    ignore_older_secs: 604800"
-        if [ -n "$ml" ]; then
-          printf "    multiline:\n      start_pattern: '%s'\n      mode: halt_before\n      condition_pattern: '%s'\n      timeout_ms: 1000\n" "$ml" "$ml"
-        fi
+        emit_multiline "$ml"
         ;;
       docker)
         echo "    type: docker_logs"
+        emit_multiline "$ml"
         if [ "$alvo" != "*" ]; then
           printf '%s' "$alvo" | grep -Eq "$SAFE_RE" || die "linha $_n: conteiner invalido '$alvo'"
           echo "    include_containers: [\"$alvo\"]"
@@ -145,15 +154,26 @@ gen_config() { # gen_config <sources-file> <env-file>
       echo "    source: |"
       echo "      .noc_app = \"$nome\""
       echo "      .noc_ts = now()"
+      echo "      ts0 = .timestamp"
+      echo "      if is_timestamp(ts0) { .noc_ts = ts0 }"
       echo "      .noc_level = \"info\""
       case "$fmt" in
         iso) cat <<VRL
       msg = string!(.message)
-      m, err = parse_regex(msg, r'^(?P<d>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})[,.0-9]*\s+(?P<l>[A-Za-z]+)')
+      m, err = parse_regex(msg, r'^\[?(?P<d>\d{4}-\d{2}-\d{2})[T ](?P<t>\d{2}:\d{2}:\d{2})[,.0-9]*Z?\]?\s+(?P<l>[A-Za-z]+)')
       if err == null {
-        t, e2 = parse_timestamp(string!(m.d) + " $tz", "%Y-%m-%d %H:%M:%S %z")
+        t, e2 = parse_timestamp(string!(m.d) + " " + string!(m.t) + " $tz", "%Y-%m-%d %H:%M:%S %z")
         if e2 == null { .noc_ts = t }
         .noc_level = downcase(string!(m.l))
+      }
+VRL
+        ;;
+        python) cat <<'VRL'
+      msg = string!(.message)
+      if match(msg, r'Traceback|Erro|Error|Exception|CRITICAL|FATAL') {
+        .noc_level = "error"
+      } else if match(msg, r'(?i)\bwarn') {
+        .noc_level = "warn"
       }
 VRL
         ;;
@@ -193,6 +213,9 @@ VRL
       origem = string(.container_name) ?? string(.file) ?? string(._SYSTEMD_UNIT) ?? "-"
       origem = replace(origem, "\\"", "")
       lvl = string!(.noc_level)
+      if !includes(["error", "err", "fatal", "critical", "severe", "warn", "warning", "info", "debug", "trace"], lvl) { lvl = "info" }
+      msg = replace(msg, r'(?i)(x-amz-(?:signature|credential|security-token)=)[^&\s"]+', "\${1}[REDACTED]")
+      msg = replace(msg, r'(?i)((?:password|passwd|senha|secret|token|api[_-]?key|authorization)["]?\s*[:=]\s*["]?)[^\s&,;"]+', "\${1}[REDACTED]")
       sev = 6
       if lvl == "error" || lvl == "err" || lvl == "fatal" || lvl == "critical" || lvl == "severe" { sev = 3 }
       else if lvl == "warn" || lvl == "warning" { sev = 4 }
